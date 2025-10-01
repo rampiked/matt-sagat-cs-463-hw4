@@ -6,6 +6,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::{Arc, RwLock};
 use kvstore::TreeMap;
 use std::fs::*;
+//I added this:
+use std::io::Seek;
 
 #[derive(Parser, Debug, Clone)]
 #[command(author, version, about, long_about = None)]
@@ -30,75 +32,140 @@ struct Args {
     #[arg(short, long, default_value = "kvstore.log")]
     logfile: String,
 
-
+    /// Number of updates before writing full DB snapshot
+    #[arg(long, default_value_t = 1000)]
+    snapshot_interval: usize,
 
     /// Pass this code to the server EXIT command to have it exit
     #[arg(short, long, default_value = "")]
     exit_code: String,    
 }
 
-fn handle_client(args: Arc<Args>, stream: TcpStream, map: Arc<RwLock<TreeMap<String, String>>>) {
+fn handle_client(
+    args: Arc<Args>,
+    stream: TcpStream,
+    map: Arc<RwLock<TreeMap<String, String>>>
+) {
     let mut writer = stream.try_clone().unwrap();
     let reader = BufReader::new(&stream);
     let mut lines = reader.lines();
     let mut response = String::new();
+    let mut updates_since_snapshot = 0;
+
+    // In-memory WAL batch
+    let mut batched_log: Vec<String> = Vec::new();
+
     while let Some(Ok(line)) = lines.next() {
         let parts: Vec<&str> = line.trim_end().splitn(3, ' ').collect();
+
         match parts[0] {
             "GET" if parts.len() == 2 => {
-                let map = map.read().unwrap();                
-                response.push_str(&match map.get(&parts[1].to_string()) {
+                let map_read = map.read().unwrap();
+                response.push_str(&match map_read.get(&parts[1].to_string()) {
                     Some(v) => format!("OK {}\r\n", v),
-                    None    => "ERR NotFound\r\n".into(),
+                    None => "ERR NotFound\r\n".into(),
                 });
             }
+
             "SET" if parts.len() == 3 => {
-                let mut map = map.write().unwrap();
-                map.insert(parts[1].to_string(), parts[2].to_string());
+                updates_since_snapshot += 1;
+
+                // --- Add to in-memory WAL batch ---
                 if !args.memonly {
-                    if let Err(e) = map.save_to_file(&args.dbfile) {
-                        eprintln!("Failed to save DB: {}", e);
-                    }
+                    batched_log.push(line.clone());
                 }
+
+                // --- Apply update to the map ---
+                let mut map_write = map.write().unwrap();
+                map_write.insert(parts[1].to_string(), parts[2].to_string());
                 response.push_str("OK\r\n");
             }
+
             "REMOVE" if parts.len() == 2 => {
-                let mut map = map.write().unwrap();
-                response.push_str(match map.remove(&parts[1].to_string()) {
-                    Some(_) => {
-                        if !args.memonly {
-                            if let Err(e) = map.save_to_file(&args.dbfile) {
-                                eprintln!("Failed to save DB: {}", e);
-                            }
-                        }
-                        "OK\r\n"
-                    }
+                updates_since_snapshot += 1;
+
+                if !args.memonly {
+                    batched_log.push(line.clone());
+                }
+
+                let mut map_write = map.write().unwrap();
+                response.push_str(match map_write.remove(&parts[1].to_string()) {
+                    Some(_) => "OK\r\n",
                     None => "ERR NotFound\r\n",
                 });
             }
+
             "SEEK" if parts.len() == 2 => {
-                let map = map.read().unwrap();
-                response.push_str(&match map.seek_ge(&parts[1].to_string()) {
+                let map_read = map.read().unwrap();
+                response.push_str(&match map_read.seek_ge(&parts[1].to_string()) {
                     Some((k, v)) => format!("OK {} {}\r\n", k, v),
-                    None          => "ERR NotFound\r\n".into(),
+                    None => "ERR NotFound\r\n".into(),
                 });
             }
+
             "ENDBATCH" => {
+                // --- Send accumulated responses ---
                 writer.write_all(response.as_bytes()).unwrap();
-                response=String::new();
-            }            
-            "EXIT" if parts.len() == 2 && parts[1] == args.exit_code  => {
+                response.clear();
+
+                // --- Flush WAL batch to disk ---
+                if !batched_log.is_empty() && !args.memonly {
+                    if let Ok(mut f) = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&args.logfile)
+                    {
+                        for entry in batched_log.drain(..) {
+                            if let Err(e) = writeln!(f, "{}", entry) {
+                                eprintln!("Failed to flush WAL batch: {}", e);
+                            }
+                        }
+                        if let Err(e) = f.flush() {
+                            eprintln!("Failed to flush WAL to disk: {}", e);
+                        }
+                    }
+                }
+
+                // --- Snapshot if interval reached ---
+                if !args.memonly && updates_since_snapshot >= args.snapshot_interval {
+                    let map_clone = map.clone();
+                    let dbfile = args.dbfile.clone();
+                    let logfile = args.logfile.clone();
+
+                    std::thread::spawn(move || {
+                        // Save snapshot
+                        let map_read = map_clone.read().unwrap();
+                        if let Err(e) = map_read.save_to_file(&dbfile) {
+                            eprintln!("Failed to save DB snapshot: {}", e);
+                        }
+
+                        // Truncate WAL
+                        if let Ok(mut f) = OpenOptions::new().write(true).open(&logfile) {
+                            if let Err(e) = f.set_len(0) {
+                                eprintln!("Failed to truncate WAL: {}", e);
+                            }
+                            if let Err(e) = f.seek(std::io::SeekFrom::Start(0)) {
+                                eprintln!("Failed to rewind WAL: {}", e);
+                            }
+                        }
+                    });
+
+                    updates_since_snapshot = 0;
+                }
+            }
+
+            "EXIT" if parts.len() == 2 && parts[1] == args.exit_code => {
                 eprintln!("Received EXIT command with correct exit code. Exiting.");
                 std::process::exit(0);
             }
-            _ => { 
-                response="ERR UnknownCommand\r\n".into();
+
+            _ => {
+                response = "ERR UnknownCommand\r\n".into();
             }
-            // This is a handy special command to help with profiling the server. Would 
-            // not recommend having a command like this in your typical key-value store!
-        };
+        }
     }
 }
+
 
 fn recover_from_log(map: &mut TreeMap<String,String>, log: File) { 
     let mut lines = BufReader::new(log).lines();
